@@ -19,7 +19,7 @@ func init() {
 }
 
 func isProductionEnv() bool {
-	env := os.Getenv("APP_ENV")
+	env := messagingEnv()
 	return env == "prod" || env == "production"
 }
 
@@ -60,7 +60,7 @@ func NewSQSSubscriber(queueName string, workerCount int) (*SQSSubscriber, error)
 	ctx, cancel := context.WithCancel(context.Background())
 
 	if !isProductionEnv() {
-		queueName = fmt.Sprintf("%s_%s", os.Getenv("APP_ENV"), queueName)
+		queueName = fmt.Sprintf("%s_%s", messagingEnv(), queueName)
 	}
 
 	accountID := os.Getenv("AWS_ACCOUNT_ID")

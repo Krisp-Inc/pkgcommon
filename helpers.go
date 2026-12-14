@@ -83,21 +83,32 @@ func LoadEnvFile() {
 	}
 }
 
+// messagingEnv is the environment that prefixes topic and queue names:
+// MESSAGING_ENV when set, otherwise APP_ENV.
+func messagingEnv() string {
+	if env := os.Getenv("MESSAGING_ENV"); env != "" {
+		return env
+	}
+	return os.Getenv("APP_ENV")
+}
+
 func GetQueueURL(queue string) string {
 	LoadEnvFile()
-	if os.Getenv("APP_ENV") == "prod" || os.Getenv("APP_ENV") == "production" || os.Getenv("APP_ENV") == "" {
+	env := messagingEnv()
+	if env == "prod" || env == "production" || env == "" {
 		return fmt.Sprintf("https://sqs.%s.amazonaws.com/%s/%s", os.Getenv("AWS_REGION"), os.Getenv("AWS_ACCOUNT_ID"), queue)
 	} else {
-		return fmt.Sprintf("https://sqs.%s.amazonaws.com/%s/%s_%s", os.Getenv("AWS_REGION"), os.Getenv("AWS_ACCOUNT_ID"), os.Getenv("APP_ENV"), queue)
+		return fmt.Sprintf("https://sqs.%s.amazonaws.com/%s/%s_%s", os.Getenv("AWS_REGION"), os.Getenv("AWS_ACCOUNT_ID"), env, queue)
 	}
 }
 
 func GetSNSArn(sns string) string {
 	LoadEnvFile()
-	if os.Getenv("APP_ENV") == "prod" || os.Getenv("APP_ENV") == "production" || os.Getenv("APP_ENV") == "" {
+	env := messagingEnv()
+	if env == "prod" || env == "production" || env == "" {
 		return fmt.Sprintf("arn:aws:sns:%s:%s:%s", os.Getenv("AWS_REGION"), os.Getenv("AWS_ACCOUNT_ID"), sns)
 	} else {
-		return fmt.Sprintf("arn:aws:sns:%s:%s:%s_%s", os.Getenv("AWS_REGION"), os.Getenv("AWS_ACCOUNT_ID"), os.Getenv("APP_ENV"), sns)
+		return fmt.Sprintf("arn:aws:sns:%s:%s:%s_%s", os.Getenv("AWS_REGION"), os.Getenv("AWS_ACCOUNT_ID"), env, sns)
 	}
 }
 

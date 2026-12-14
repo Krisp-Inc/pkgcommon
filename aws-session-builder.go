@@ -17,8 +17,11 @@ func BuildSession() (*session.Session, error) {
 	creds := GetCredentials()
 
 	sessionConfig := aws.Config{
-		Region:      aws.String(creds.Region),
-		Credentials: credentials.NewStaticCredentials(creds.AccessKey, creds.SecretKey, ""),
+		Region: aws.String(creds.Region),
+	}
+	// Both keys empty: leave Credentials nil so the SDK default chain runs (e.g. Pod Identity).
+	if creds.AccessKey != "" || creds.SecretKey != "" {
+		sessionConfig.Credentials = credentials.NewStaticCredentials(creds.AccessKey, creds.SecretKey, "")
 	}
 
 	sess := session.Must(session.NewSessionWithOptions(session.Options{
