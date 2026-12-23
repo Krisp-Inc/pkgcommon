@@ -104,20 +104,6 @@ func (cache *RedisCache) CompareAndSet(key, expected, value string, exp time.Dur
 // Get a item by key from redis
 func (cache *RedisCache) Get(key string) (string, error) {
 
-	duration, err := cache.client.TTL(key).Result()
-	if err != nil {
-		return "", err
-	}
-
-	switch {
-	case cache.client.Keys(key) == nil:
-		return "", errors.New("invalid code")
-	case duration.Seconds() == -2:
-		return "", errors.New("key does not exist")
-	case duration.Seconds() == -1:
-		return "", errors.New("the key will not expire")
-	}
-
 	val, err := cache.client.Get(key).Result()
 
 	if err != nil {

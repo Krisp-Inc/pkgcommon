@@ -4,6 +4,7 @@
 package pkgcommon
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
@@ -223,6 +224,84 @@ func TestRedisCacheCompareAndSet(t *testing.T) {
 		}
 		if got, err := c.client.LRange(key, 0, -1).Result(); err != nil || len(got) != 1 || got[0] != "x" {
 			t.Fatalf("LRANGE = %v, %v; want [x]", got, err)
+		}
+	})
+}
+
+type cmdRecorder struct {
+	mu    sync.Mutex
+	names []string
+}
+
+func (r *cmdRecorder) BeforeProcess(ctx context.Context, cmd redis.Cmder) (context.Context, error) {
+	r.mu.Lock()
+	r.names = append(r.names, cmd.Name())
+	r.mu.Unlock()
+	return ctx, nil
+}
+
+func (r *cmdRecorder) AfterProcess(ctx context.Context, cmd redis.Cmder) error { return nil }
+
+func (r *cmdRecorder) BeforeProcessPipeline(ctx context.Context, cmds []redis.Cmder) (context.Context, error) {
+	return ctx, nil
+}
+
+func (r *cmdRecorder) AfterProcessPipeline(ctx context.Context, cmds []redis.Cmder) error {
+	return nil
+}
+
+func TestRedisCacheGet(t *testing.T) {
+	c := newTestRedisCache(t)
+
+	// Get returns redis.Nil for an absent key.
+	mustBeMissing := func(t *testing.T, key string) {
+		t.Helper()
+		if got, err := c.Get(key); err != redis.Nil {
+			t.Fatalf("Get(%q) = %q, %v; want redis.Nil", key, got, err)
+		}
+	}
+
+	t.Run("key with ttl returns its value", func(t *testing.T) {
+		key := randomKey(t, c)
+		if err := c.Set(key, "v", time.Minute); err != nil {
+			t.Fatal(err)
+		}
+		valueMustBe(t, c, key, "v")
+	})
+
+	t.Run("missing key", func(t *testing.T) {
+		mustBeMissing(t, randomKey(t, c))
+	})
+
+	t.Run("key without expiry is returned", func(t *testing.T) {
+		key := randomKey(t, c)
+		if err := c.client.Set(key, "v", 0).Err(); err != nil {
+			t.Fatal(err)
+		}
+		valueMustBe(t, c, key, "v")
+	})
+
+	t.Run("glob characters are looked up literally", func(t *testing.T) {
+		key := randomKey(t, c)
+		if err := c.Set(key, "v", time.Minute); err != nil {
+			t.Fatal(err)
+		}
+		mustBeMissing(t, key+"*")
+	})
+
+	t.Run("sends only GET", func(t *testing.T) {
+		key := randomKey(t, c)
+		if err := c.Set(key, "v", time.Minute); err != nil {
+			t.Fatal(err)
+		}
+		rec := &cmdRecorder{}
+		c.client.AddHook(rec)
+		valueMustBe(t, c, key, "v")
+
+		rec.mu.Lock()
+		defer rec.mu.Unlock()
+		if len(rec.names) != 1 || rec.names[0] != "get" {
+			t.Fatalf("commands sent by Get = %v; want exactly [get]", rec.names)
 		}
 	})
 }
