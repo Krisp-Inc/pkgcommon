@@ -1,4 +1,4 @@
-// Needs a .env in the working directory, like sqs-timeout_test.go.
+// Needs a .env in the working directory (an empty one is enough), like sqs-timeout_test.go.
 package pkgcommon
 
 import (
@@ -42,6 +42,8 @@ func fakeSQS(t *testing.T) func() map[string]any {
 	t.Setenv("AWS_REGION", "us-east-1")
 	t.Setenv("AWS_ACCESS_KEY_ID", "test")
 	t.Setenv("AWS_SECRET_ACCESS_KEY", "test")
+	t.Setenv("AWS_SESSION_TOKEN", "")
+	t.Setenv("AWS_PROFILE", "")
 	t.Setenv("AWS_CONFIG_FILE", none)
 	t.Setenv("AWS_SHARED_CREDENTIALS_FILE", none)
 	t.Setenv("AWS_EC2_METADATA_DISABLED", "true")
@@ -82,7 +84,7 @@ func TestSubscriberReceiveOptions(t *testing.T) {
 }
 
 func TestSubscriberRejectsBadMaxMessages(t *testing.T) {
-	t.Setenv("AWS_ENDPOINT_URL_SQS", "http://127.0.0.1:1") // a network call would fail differently
+	fakeSQS(t) // a regression that reached the network would return nil, not this error
 	for _, n := range []int32{0, 11} {
 		if _, err := NewSQSSubscriber("q", 1, WithMaxMessages(n)); err == nil || !strings.Contains(err.Error(), "max messages") {
 			t.Errorf("n=%d: err = %v, want a max messages error", n, err)
