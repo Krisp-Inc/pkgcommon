@@ -41,14 +41,39 @@ type SQSSubscriber struct {
 	cancel      context.CancelFunc
 	started     bool
 	mu          sync.Mutex
+
+	maxMessages       int32
+	visibilityTimeout int32 // 0 sends none, so the queue's own timeout applies
+}
+
+// SubscriberOption changes how a subscriber receives; without options it takes 10 messages with a 30 s visibility timeout.
+type SubscriberOption func(*SQSSubscriber)
+
+// WithMaxMessages sets how many messages one receive takes, 1 to 10. Slow handlers want 1, so a batch does not wait out its timeout.
+func WithMaxMessages(n int32) SubscriberOption {
+	return func(s *SQSSubscriber) { s.maxMessages = n }
+}
+
+// WithQueueVisibilityTimeout uses the queue's visibility timeout instead of 30 s; it must outlast the slowest handler.
+func WithQueueVisibilityTimeout() SubscriberOption {
+	return func(s *SQSSubscriber) { s.visibilityTimeout = 0 }
 }
 
 // MessageHandler defines the function signature for processing SQS messages
 type MessageHandler func(msg *types.Message) error
 
-func NewSQSSubscriber(queueName string, workerCount int) (*SQSSubscriber, error) {
+func NewSQSSubscriber(queueName string, workerCount int, opts ...SubscriberOption) (*SQSSubscriber, error) {
 	if workerCount <= 0 || workerCount > maxWorkers {
 		return nil, fmt.Errorf("worker count must be between 1 and %d", maxWorkers)
+	}
+	s := &SQSSubscriber{workerCount: workerCount, maxMessages: maxMessages, visibilityTimeout: visibilityTimeout}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(s)
+		}
+	}
+	if s.maxMessages < 1 || s.maxMessages > maxMessages {
+		return nil, fmt.Errorf("max messages must be between 1 and %d", maxMessages)
 	}
 
 	cfg, err := config.LoadDefaultConfig(context.Background())
@@ -81,13 +106,8 @@ func NewSQSSubscriber(queueName string, workerCount int) (*SQSSubscriber, error)
 		return nil, err
 	}
 
-	return &SQSSubscriber{
-		client:      client,
-		queueURL:    result.QueueUrl,
-		workerCount: workerCount,
-		ctx:         ctx,
-		cancel:      cancel,
-	}, nil
+	s.client, s.queueURL, s.ctx, s.cancel = client, result.QueueUrl, ctx, cancel
+	return s, nil
 }
 
 func (s *SQSSubscriber) AddHandler(handler MessageHandler) {
@@ -183,9 +203,9 @@ func (s *SQSSubscriber) receiveMessages() (*sqs.ReceiveMessageOutput, error) {
 			"All",
 		},
 		QueueUrl:            s.queueURL,
-		MaxNumberOfMessages: maxMessages,
+		MaxNumberOfMessages: s.maxMessages,
 		WaitTimeSeconds:     waitTimeSeconds,
-		VisibilityTimeout:   visibilityTimeout,
+		VisibilityTimeout:   s.visibilityTimeout,
 	})
 }
 
