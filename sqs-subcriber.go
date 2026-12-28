@@ -5,9 +5,13 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"path"
+	"runtime"
+	"runtime/debug"
 	"sync"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/sqs"
 	"github.com/aws/aws-sdk-go-v2/service/sqs/types"
@@ -70,7 +74,9 @@ func WithPollHook(hook func()) SubscriberOption {
 // deleteTimeout covers the SDK's retries of one delete; Stop() waits up to this long for a delete in flight.
 var deleteTimeout = 10 * time.Second
 
-// MessageHandler defines the function signature for processing SQS messages
+// MessageHandler defines the function signature for processing SQS messages.
+// A panic counts as a returned error. These still end the process: a panic in a goroutine the handler starts,
+// a Go fatal error (for example concurrent map access), os.Exit and log.Fatal.
 type MessageHandler func(msg *types.Message) error
 
 func NewSQSSubscriber(queueName string, workerCount int, opts ...SubscriberOption) (*SQSSubscriber, error) {
@@ -224,20 +230,47 @@ func (s *SQSSubscriber) receiveMessages() (*sqs.ReceiveMessageOutput, error) {
 	return out, err
 }
 
-func (s *SQSSubscriber) processMessage(msg *types.Message) {
-	var processError error
+// runHandlers reports whether every handler succeeded.
+func (s *SQSSubscriber) runHandlers(msg *types.Message) (ok bool) {
+	returned := false // recover() alone misses runtime.Goexit and, with GODEBUG=panicnil=1, panic(nil)
+	defer func() {
+		if returned {
+			return
+		}
+		defer func() { _ = recover() }() // a log writer that panics must not end the process either
+		log.Printf("Panic in message handler: %s: %s\n%s", s.logRef(msg), panicReason(recover()), debug.Stack())
+	}()
 
-	// Execute all handlers for the message
 	for _, handler := range s.handlers {
 		if err := handler(msg); err != nil {
-			processError = err
-			log.Printf("Error processing message: %v", err)
-			break
+			log.Printf("Error processing message: %s: %q", s.logRef(msg), err)
+			returned = true
+			return false
 		}
 	}
+	returned = true
+	return true
+}
 
+// logRef names a message in logs without its content.
+func (s *SQSSubscriber) logRef(msg *types.Message) string {
+	return fmt.Sprintf("queue=%s message=%s", path.Base(aws.ToString(s.queueURL)), aws.ToString(msg.MessageId))
+}
+
+// panicReason gives only the type of a non-runtime panic value: the value can carry message content.
+func panicReason(r any) string {
+	if r == nil {
+		return "runtime.Goexit or panic(nil)"
+	}
+	if err, ok := r.(runtime.Error); ok {
+		return err.Error()
+	}
+	return fmt.Sprintf("%T", r)
+}
+
+func (s *SQSSubscriber) processMessage(msg *types.Message) {
 	// If message was processed successfully, delete it
-	if processError == nil {
+	if s.runHandlers(msg) {
 		if msg.ReceiptHandle != nil {
 			// Not cancelled by Stop(): the work is done, so a skipped delete would only run it again.
 			ctx, cancel := context.WithTimeout(context.WithoutCancel(s.ctx), deleteTimeout)
@@ -247,7 +280,7 @@ func (s *SQSSubscriber) processMessage(msg *types.Message) {
 			})
 			cancel()
 			if err != nil {
-				log.Printf("Error deleting message: %v", err)
+				log.Printf("Error deleting message: %s: %q", s.logRef(msg), err)
 			}
 		}
 	}
