@@ -4,13 +4,16 @@ package pkgcommon
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
 	awsv2 "github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/sqs"
+	"github.com/aws/aws-sdk-go-v2/service/sqs/types"
 	awsv1 "github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/aws/credentials"
 	"github.com/aws/aws-sdk-go/aws/session"
@@ -71,7 +74,13 @@ func TestReceiveMessagesTimesOut(t *testing.T) {
 func TestSubscriberReceiveTimesOut(t *testing.T) {
 	url := hangingSQS(t)
 	shortSQSTimeout(t)
-	s := &SQSSubscriber{
+	s := subscriberFor(context.Background(), url)
+	mustReturn(t, func() error { _, err := s.receiveMessages(); return err })
+}
+
+// subscriberFor builds a subscriber against url without NewSQSSubscriber's queue lookup.
+func subscriberFor(ctx context.Context, url string) *SQSSubscriber {
+	return &SQSSubscriber{
 		client: sqs.New(sqs.Options{
 			Region:           "us-east-1",
 			BaseEndpoint:     awsv2.String(url),
@@ -79,7 +88,79 @@ func TestSubscriberReceiveTimesOut(t *testing.T) {
 			RetryMaxAttempts: 1,
 		}),
 		queueURL: awsv2.String(url + "/1/q"),
-		ctx:      context.Background(),
+		ctx:      ctx,
+		handlers: []MessageHandler{func(*types.Message) error { return nil }},
 	}
-	mustReturn(t, func() error { _, err := s.receiveMessages(); return err })
+}
+
+func TestProcessedMessageIsDeletedAfterStop(t *testing.T) {
+	deleted := make(chan string, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		deleted <- r.Header.Get("X-Amz-Target")
+		w.Header().Set("Content-Type", "application/x-amz-json-1.0")
+		_, _ = io.WriteString(w, `{}`)
+	}))
+	t.Cleanup(srv.Close)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	s := subscriberFor(ctx, srv.URL)
+	// Stop() arrives while the handler is still working.
+	s.handlers = []MessageHandler{func(*types.Message) error { cancel(); return nil }}
+	s.processMessage(&types.Message{ReceiptHandle: awsv2.String("h")})
+
+	select {
+	case target := <-deleted:
+		if !strings.HasSuffix(target, ".DeleteMessage") {
+			t.Fatalf("target = %q, want DeleteMessage", target)
+		}
+	default:
+		t.Fatal("processed message was not deleted, so it would be delivered again")
+	}
+}
+
+func TestDeleteAfterStopHasItsOwnDeadline(t *testing.T) {
+	url := hangingSQS(t)
+	old := deleteTimeout
+	deleteTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { deleteTimeout = old })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	start := time.Now()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		subscriberFor(ctx, url).processMessage(&types.Message{ReceiptHandle: awsv2.String("h")})
+	}()
+	select {
+	case <-done:
+		if took := time.Since(start); took < deleteTimeout {
+			t.Fatalf("delete returned after %s, before its %s deadline", took, deleteTimeout)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("delete still blocked after 5s; no deadline applied")
+	}
+}
+
+func TestPollHookRunsOnSuccessAndError(t *testing.T) {
+	for name, code := range map[string]int{"success": http.StatusOK, "error": http.StatusBadRequest} {
+		t.Run(name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/x-amz-json-1.0")
+				w.WriteHeader(code)
+				_, _ = io.WriteString(w, `{}`)
+			}))
+			t.Cleanup(srv.Close)
+
+			polls := 0
+			s := subscriberFor(context.Background(), srv.URL)
+			WithPollHook(func() { polls++ })(s)
+			if _, err := s.receiveMessages(); (err != nil) != (code != http.StatusOK) {
+				t.Fatalf("err = %v for http %d", err, code)
+			}
+			if polls != 1 {
+				t.Fatalf("hook ran %d times, want 1", polls)
+			}
+		})
+	}
 }

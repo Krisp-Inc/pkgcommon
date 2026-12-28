@@ -44,6 +44,7 @@ type SQSSubscriber struct {
 
 	maxMessages       int32
 	visibilityTimeout int32 // 0 sends none, so the queue's own timeout applies
+	pollHook          func()
 }
 
 // SubscriberOption changes how a subscriber receives; without options it takes 10 messages with a 30 s visibility timeout.
@@ -58,6 +59,16 @@ func WithMaxMessages(n int32) SubscriberOption {
 func WithQueueVisibilityTimeout() SubscriberOption {
 	return func(s *SQSSubscriber) { s.visibilityTimeout = 0 }
 }
+
+// WithPollHook calls hook each time a receive returns, with or without an error, so a health check can tell a live poll loop from a stuck one.
+// A goroutine does not poll while it handles messages, and a call does not mean the receive worked.
+// Every worker goroutine calls it, so it must be safe for concurrent use and must not block, panic or call Stop.
+func WithPollHook(hook func()) SubscriberOption {
+	return func(s *SQSSubscriber) { s.pollHook = hook }
+}
+
+// deleteTimeout covers the SDK's retries of one delete; Stop() waits up to this long for a delete in flight.
+var deleteTimeout = 10 * time.Second
 
 // MessageHandler defines the function signature for processing SQS messages
 type MessageHandler func(msg *types.Message) error
@@ -195,7 +206,7 @@ func (s *SQSSubscriber) receiveMessages() (*sqs.ReceiveMessageOutput, error) {
 	ctx, cancel := context.WithTimeout(s.ctx, sqsCallTimeout)
 	defer cancel()
 
-	return s.client.ReceiveMessage(ctx, &sqs.ReceiveMessageInput{
+	out, err := s.client.ReceiveMessage(ctx, &sqs.ReceiveMessageInput{
 		AttributeNames: []types.QueueAttributeName{
 			types.QueueAttributeNameAll,
 		},
@@ -207,6 +218,10 @@ func (s *SQSSubscriber) receiveMessages() (*sqs.ReceiveMessageOutput, error) {
 		WaitTimeSeconds:     waitTimeSeconds,
 		VisibilityTimeout:   s.visibilityTimeout,
 	})
+	if s.pollHook != nil {
+		s.pollHook()
+	}
+	return out, err
 }
 
 func (s *SQSSubscriber) processMessage(msg *types.Message) {
@@ -224,7 +239,8 @@ func (s *SQSSubscriber) processMessage(msg *types.Message) {
 	// If message was processed successfully, delete it
 	if processError == nil {
 		if msg.ReceiptHandle != nil {
-			ctx, cancel := context.WithTimeout(s.ctx, sqsCallTimeout)
+			// Not cancelled by Stop(): the work is done, so a skipped delete would only run it again.
+			ctx, cancel := context.WithTimeout(context.WithoutCancel(s.ctx), deleteTimeout)
 			_, err := s.client.DeleteMessage(ctx, &sqs.DeleteMessageInput{
 				QueueUrl:      s.queueURL,
 				ReceiptHandle: msg.ReceiptHandle,
